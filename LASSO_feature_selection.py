@@ -55,17 +55,17 @@ def load_and_merge_data(ml_dataset_path: str, experiment: str = "OCTall") -> pd.
             num = int(num.split("-")[1])
             merged_dataset.query("GROUP != @grp or PATIENT != @num or EYE != @eye", inplace=True)
 
-    # Cargamos TODAS las variables posibles de OCT para luego dejar que el modelo decida cuáles son relevantes para CDA
+    # Cargamos TODAS las variables posibles de OCT para luego dejar que el modelo decida cuáles son relevantes para predecir el EDSS
     custom_fields_oct_gca = ["GC_AVERAGE", "GC_MINIMUM", "GC_TEMPSUP", "GC_SUP", "GC_NASSUP", "GC_NASINF", "GC_INF", "GC_TEMPINF", "RNFL_AVERAGE", "RNFL_MINIMUM", "RNFL_TEMPSUP", "RNFL_SUP", "RNFL_NASSUP", "RNFL_NASINF", "RNFL_INF", "RNFL_TEMPINF", "OR_AVERAGE", "OR_MINIMUM", "OR_TEMPSUP", "OR_SUP", "OR_NASSUP", "OR_NASINF", "OR_INF", "OR_TEMPINF"]
-    custom_fields_oct_mta = ["Z_CENTER", 'Z_INNERTEMPORAL', "Z_INNERSUPERIOR", "Z_INNERNASAL", "Z_INNERINFERIOR", 'Z_OUTERTEMPORAL', 'Z_OUTERSUPERIOR', 'Z_OUTERNASAL', "Z_OUTERINFERIOR", "FOVEA_LOCATION", "CENTRALSUBFIELDTHICKNESS_ILMRPE", 'CUBEVOLUME-ILMRPE', 'CUBEVOLUME-ILMRPEFIT', 'CUBEVOLUME-RPERPEFIT', 'CUBEAVGTHICKNESS-ILMRPE', 'CUBEAVGTHICKNESS-ILMRPEFIT', 'CUBEAVGTHICKNESS-RPERPEFIT',]
+    custom_fields_oct_mta = ["Z_CENTER", 'Z_INNERTEMPORAL', "Z_INNERSUPERIOR", "Z_INNERNASAL", "Z_INNERINFERIOR", 'Z_OUTERTEMPORAL', 'Z_OUTERSUPERIOR', 'Z_OUTERNASAL', "Z_OUTERINFERIOR", "FOVEA_LOCATION", "CENTRALSUBFIELDTHICKNESS-ILMRPE", "CENTRALSUBFIELDTHICKNESS-ILMRPEFIT","CENTRALSUBFIELDTHICKNESS-RPERPEFIT", 'CUBEVOLUME-ILMRPE', 'CUBEVOLUME-ILMRPEFIT', 'CUBEVOLUME-RPERPEFIT', 'CUBEAVGTHICKNESS-ILMRPE', 'CUBEAVGTHICKNESS-ILMRPEFIT', 'CUBEAVGTHICKNESS-RPERPEFIT',]
     custom_fields_oct_od = ["CLOCKHOUR-1", "CLOCKHOUR-2", "CLOCKHOUR-3", "CLOCKHOUR-4", "CLOCKHOUR-5", "CLOCKHOUR-6", "CLOCKHOUR-7", "CLOCKHOUR-8", "CLOCKHOUR-9", "CLOCKHOUR-10", "CLOCKHOUR-11", "CLOCKHOUR-12", "QUADRANT_T", "QUADRANT_S", "QUADRANT_N", "QUADRANT_I", "SYMMETRY", "RIMAREA", "DISCAREA", "AVERAGE_CD_RATIO", "AVERAGETHICKNESS", "VERTICAL_CD_RATIO", "CUPVOLUME", "ONHCENTER_X", "ONHCENTER_Y", "DISK_DIAMETER"]
     all_fields = custom_fields_oct_gca + custom_fields_oct_mta + custom_fields_oct_od
     
-    keep_cols = [c for c in merged_dataset.columns if c in (all_fields + rm_keys + ['group_label', 'AGE', 'SEX', 'transition_type'])]
+    keep_cols = [c for c in merged_dataset.columns if c in (all_fields + rm_keys + ['group_label', 'AGE', 'SEX', 'transition_type', 'CDA'])]
     return merged_dataset[keep_cols].copy()
 
 def get_xy_groups(df: pd.DataFrame):
-    ignore_cols = ['GROUP', 'PATIENT', 'STUDY_DATE', 'EYE', 'group_label', 'transition_type']
+    ignore_cols = ['GROUP', 'PATIENT', 'STUDY_DATE', 'EYE', 'group_label', 'transition_type', 'CDA']
     feature_cols = [c for c in df.columns if c not in ignore_cols]
     
     X = df[feature_cols].to_numpy()
@@ -103,6 +103,8 @@ def main():
     X_df['group_label'] = y
     if 'transition_type' in df.columns:
         X_df['transition_type'] = df['transition_type'].to_numpy()
+    if 'CDA' in df.columns:
+        X_df['CDA'] = df['CDA'].to_numpy()
     X_df.to_csv(out_dir / 'X_matrix.csv', index=False)
     print(f"Saved X matrix with target to {out_dir/ 'X_matrix.csv'}")
 

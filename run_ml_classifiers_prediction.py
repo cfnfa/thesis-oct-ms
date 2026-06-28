@@ -172,6 +172,7 @@ def build_feature_dataframe(experiment: str,
     'OR_MINIMUM',
 ]
 
+
     if experiment == "OCT":
         selected_fields = custom_fields_oct
     elif experiment == "OCTall":
@@ -231,7 +232,10 @@ def get_xy_groups(df: pd.DataFrame):
     y = df['group_label'].astype(np.uint8).to_numpy() # La nueva variable objetivo (1 o 0)
     groups = df['PATIENT'].to_numpy() # Identificador para evitar fuga de datos
     eyes = df['EYE'].to_numpy() # Ojo (OD/OS) para análisis de acuerdo
-    transition_types = df['transition_type'].to_numpy() if 'transition_type' in df.columns else None
+    transition_types = (
+        pd.to_numeric(df['transition_type'], errors='coerce').to_numpy()
+        if 'transition_type' in df.columns else None
+    )
     
     return X, y, groups, eyes, feature_cols, transition_types
 
@@ -911,9 +915,14 @@ def compute_eye_agreement(predictions, n_splits, out_dir):
 
 
 def compute_transition_type_performance(predictions, n_splits, out_dir):
-    """Compute model performance by transition_type for each model and fold."""
+    """Compute performance by valid transition_type values.
+
+    Rows with an unknown transition_type are excluded from this secondary
+    stratified analysis only. They remain part of the main model evaluation.
+    """
     transition_results = []
     model_transition_details = {}
+    excluded_rows = 0
 
     for model_name in sorted(set(key.split('_fold')[0] for key in predictions.keys())):
         rows = []
@@ -928,13 +937,27 @@ def compute_transition_type_performance(predictions, n_splits, out_dir):
                 continue
 
             fold_df = pd.DataFrame({
-                'transition_type': transition_type,
+                'transition_type': pd.to_numeric(
+                    pd.Series(transition_type), errors='coerce'
+                ),
                 'y_true': pred_data['y_true'],
                 'y_pred': pred_data['y_pred'],
                 'y_score': pred_data['y_score'],
             })
 
-            for t_type in sorted(fold_df['transition_type'].dropna().unique()):
+            if len(fold_df) != len(pred_data['y_true']):
+                raise ValueError(
+                    f"transition_type length does not match predictions for {key}."
+                )
+
+            valid_transition_mask = fold_df['transition_type'].notna()
+            excluded_rows += int((~valid_transition_mask).sum())
+            fold_df = fold_df.loc[valid_transition_mask].copy()
+
+            if fold_df.empty:
+                continue
+
+            for t_type in sorted(fold_df['transition_type'].unique()):
                 subset = fold_df[fold_df['transition_type'] == t_type]
                 if subset.empty:
                     continue
@@ -1020,6 +1043,10 @@ def compute_transition_type_performance(predictions, n_splits, out_dir):
         f.write('=' * 80 + '\n')
         f.write('MODEL PERFORMANCE BY TRANSITION_TYPE\n')
         f.write('=' * 80 + '\n\n')
+        f.write(
+            'Rows with NaN/invalid transition_type excluded from this analysis: '
+            f'{excluded_rows}\n\n'
+        )
         for model_name, details_df in model_transition_details.items():
             f.write(f'Model: {model_name}\n')
             f.write('-' * 80 + '\n')
@@ -1061,7 +1088,7 @@ def main():
     
     X, y, groups, eyes, feature_cols, transition_types = get_xy_groups(df)
 
-    print(f"Samples (Eyes): {len(y)} | Group 1 (CDA): {int(y.sum())} | Group 0 (No CDA): {int((1-y).sum())}")
+    print(f"Samples (Eyes): {len(y)} | Group 1 (Edss>3): {int(y.sum())} | Group 0 (Edss<=3): {int((1-y).sum())}")
     print(f"Features mapped: {len(feature_cols)}")
 
     # PARTICIÓN LONGITUDINAL de los datos en Folds para validación cruzada - respetando grupos (pacientes)
