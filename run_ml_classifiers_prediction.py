@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from scipy import stats
 
 from sklearn.pipeline import Pipeline
+from sklearn.base import clone
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import roc_auc_score, accuracy_score, f1_score, balanced_accuracy_score, confusion_matrix, precision_score, recall_score
@@ -154,7 +155,7 @@ def build_feature_dataframe(experiment: str,
     ]
     
     
-    custom_fields_edssgroups_optimizado = [
+    custom_fields_edssgroups_optimizado_backup = [
     'AGE',
     'CLOCKHOUR-11',
     'QUADRANT_S',
@@ -171,7 +172,23 @@ def build_feature_dataframe(experiment: str,
     'RNFL_NASINF',
     'OR_MINIMUM',
 ]
-
+    custom_fields_edssgroups_optimizado= [
+    'AGE',
+    'RNFL_NASSUP',
+    'CLOCKHOUR-11',
+    'RNFL_SUP',
+    'RNFL_NASINF',
+    'GC_INF',
+    'Z_INNERINFERIOR',
+    'CENTRALSUBFIELDTHICKNESS-ILMRPEFIT',
+    'Z_INNERSUPERIOR',
+    'GC_MINIMUM',
+    'GC_SUP',
+    'GC_NASSUP',
+    'CLOCKHOUR-3',
+    'CLOCKHOUR-10',
+    'OR_MINIMUM'
+    ]
 
     if experiment == "OCT":
         selected_fields = custom_fields_oct
@@ -298,6 +315,19 @@ def find_best_threshold(y_true, y_score):
     return float(best_threshold)
 
 
+def get_prediction_scores(model, X):
+    if hasattr(model.named_steps['clf'], 'predict_proba'):
+        return model.predict_proba(X)[:, 1]
+
+    clf_obj = model.named_steps['clf']
+    if hasattr(clf_obj, 'decision_function'):
+        scores = clf_obj.decision_function(X)
+        score_min, score_max = np.min(scores), np.max(scores)
+        return (scores - score_min) / (score_max - score_min + 1e-12)
+
+    return model.predict(X)
+
+
 def build_classifiers(seed: int = 100, class_weight_ratio: float = 1.0):
     """Returns dictionary of classifiers configured to better handle imbalanced positive classes."""
     pos_weight = max(1.0, float(class_weight_ratio))
@@ -327,7 +357,7 @@ def build_classifier_param_grids():
             'clf__gamma': ['scale', 'auto', 0.001, 0.01],
         },
         'NuSVC': {
-            'clf__nu': [0.1, 0.3, 0.5, 0.7],
+            'clf__nu': [0.03, 0.05, 0.1, 0.2, 0.3,],
             'clf__gamma': ['scale', 'auto', 0.001, 0.01],
             'clf__kernel': ['rbf'],
         },
@@ -368,6 +398,25 @@ def evaluate_models(X, y, groups, eyes, transition_types, cv_indices, seed: int,
     for fold, (train_idx, val_idx) in enumerate(cv_indices, start=1):
         X_tr, X_va = X[train_idx], X[val_idx]
         y_tr, y_va = y[train_idx], y[val_idx]
+        groups_tr = groups[train_idx]
+        inner_n_splits = min(
+            3,
+            len(np.unique(groups_tr)),
+            len(np.unique(groups_tr[y_tr == 1])),
+            len(np.unique(groups_tr[y_tr == 0])),
+        )
+        if inner_n_splits < 2:
+            raise ValueError(
+                f"Cannot create a group-aware inner CV split for outer fold {fold}: "
+                f"at least two patient groups per class are required."
+            )
+        inner_cv_indices = generate_valid_stratified_group_splits(
+            X_tr,
+            y_tr,
+            groups_tr,
+            n_splits=inner_n_splits,
+            seed=seed + fold,
+        )
         class_weight_ratio = get_class_weight_ratio(y_tr)
         classifiers = build_classifiers(seed=seed, class_weight_ratio=class_weight_ratio)
 
@@ -378,12 +427,13 @@ def evaluate_models(X, y, groups, eyes, transition_types, cv_indices, seed: int,
                 ('clf', model),
             ])
 
-            # Perform GridSearchCV on training data only
+            # Tune only within the outer training patients. The precomputed
+            # inner folds also keep all samples from each patient together.
             print(f"  Running GridSearchCV for {name} (Fold {fold}/{len(cv_indices)})...")
             grid_search = GridSearchCV(
                 pipe,
                 param_grids[name],
-                cv=min(3, len(np.unique(y_tr))),  # Use 3-fold CV within training data, or fewer if needed
+                cv=inner_cv_indices,
                 scoring='roc_auc',
                 n_jobs=-1,
                 verbose=0,
@@ -391,7 +441,7 @@ def evaluate_models(X, y, groups, eyes, transition_types, cv_indices, seed: int,
             )
             
             try:
-                grid_search.fit(X_tr, y_tr)
+                grid_search.fit(X_tr, y_tr, groups=groups_tr)
                 best_pipe = grid_search.best_estimator_
                 best_params = grid_search.best_params_
                 best_params_per_model[name].append(best_params)
@@ -413,20 +463,20 @@ def evaluate_models(X, y, groups, eyes, transition_types, cv_indices, seed: int,
                 elif hasattr(clf_step, 'coef_'):
                     feature_importance[name] = np.abs(clf_step.coef_[0])
 
-            # Choose a threshold that favors the positive class in each fold.
+            # Learn the threshold from group-aware out-of-fold predictions in
+            # the inner CV, so no threshold sample was used to fit its model.
             threshold = 0.5
-            if hasattr(best_pipe.named_steps['clf'], 'predict_proba'):
-                train_scores = best_pipe.predict_proba(X_tr)[:, 1]
-                threshold = find_best_threshold(y_tr, train_scores)
-                y_score = best_pipe.predict_proba(X_va)[:, 1]
-            else:
-                clf_obj = best_pipe.named_steps['clf']
-                if hasattr(clf_obj, 'decision_function'):
-                    scores = clf_obj.decision_function(X_va)
-                    s_min, s_max = np.min(scores), np.max(scores)
-                    y_score = (scores - s_min) / (s_max - s_min + 1e-12)
-                else:
-                    y_score = best_pipe.predict(X_va)
+            oof_scores = np.empty(len(y_tr), dtype=float)
+            for inner_train_idx, inner_val_idx in inner_cv_indices:
+                inner_model = clone(best_pipe)
+                inner_model.fit(X_tr[inner_train_idx], y_tr[inner_train_idx])
+                oof_scores[inner_val_idx] = get_prediction_scores(
+                    inner_model,
+                    X_tr[inner_val_idx],
+                )
+
+            threshold = find_best_threshold(y_tr, oof_scores)
+            y_score = get_prediction_scores(best_pipe, X_va)
 
             if len(np.unique(y_va)) < 2:
                 # Validation fold has only one label: AUC cannot be computed.
@@ -443,6 +493,8 @@ def evaluate_models(X, y, groups, eyes, transition_types, cv_indices, seed: int,
                 'y_true': y_va,
                 'y_score': y_score,
                 'y_pred': y_pred,
+                'oof_y_true': y_tr,
+                'oof_score': oof_scores,
                 'val_idx': val_idx,
                 'groups': groups[val_idx],  # Patient IDs for agreement analysis
                 'eyes': eyes[val_idx],      # Eye information (OD/OS) for agreement analysis
@@ -548,10 +600,14 @@ def build_ensemble_predictions(predictions: dict, df_per_fold: pd.DataFrame, n_s
     ).reset_index()
 
     model_summary['ensemble_score'] = (
-        model_summary['balanced_accuracy_mean'].rank(method='average', ascending=False) * 0.4 +
-        model_summary['recall_mean'].rank(method='average', ascending=False) * 0.35 +
-        model_summary['f1_mean'].rank(method='average', ascending=False) * 0.25
+        model_summary['balanced_accuracy_mean'].rank(method='average', ascending=False) * 0.50 +
+        model_summary['recall_mean'].rank(method='average', ascending=False) * 0.50 
     )
+    
+    # #model_summary['ensemble_score'] = (
+    #         model_summary['balanced_accuracy_mean'].rank(method='average', ascending=False) * 0.25 +
+    #         model_summary['recall_mean'].rank(method='average', ascending=False) * 0.50 +
+    #         model_summary['f1_mean'].rank(method='average', ascending=False) * 0.25   )
 
     top_models = model_summary.sort_values('ensemble_score', ascending=True).head(top_k)['model'].tolist()
 
@@ -562,6 +618,8 @@ def build_ensemble_predictions(predictions: dict, df_per_fold: pd.DataFrame, n_s
     for fold in range(1, n_splits + 1):
         sample_scores = {}
         sample_meta = {}
+        calibrated_oof_scores = []
+        oof_y_true = None
 
         for model in top_models:
             key = f"{model}_fold{fold}"
@@ -573,10 +631,25 @@ def build_ensemble_predictions(predictions: dict, df_per_fold: pd.DataFrame, n_s
             if transition_values is None:
                 transition_values = [None] * len(pred_data['y_true'])
 
+            calibrator = LogisticRegression(solver='lbfgs', max_iter=1000)
+            calibrator.fit(
+                np.asarray(pred_data['oof_score']).reshape(-1, 1),
+                pred_data['oof_y_true'],
+            )
+            calibrated_oof_score = calibrator.predict_proba(
+                np.asarray(pred_data['oof_score']).reshape(-1, 1)
+            )[:, 1]
+            calibrated_val_score = calibrator.predict_proba(
+                np.asarray(pred_data['y_score']).reshape(-1, 1)
+            )[:, 1]
+            calibrated_oof_scores.append(calibrated_oof_score)
+            if oof_y_true is None:
+                oof_y_true = np.asarray(pred_data['oof_y_true'])
+
             for sample_idx, y_true, y_score, group, eye, transition_type in zip(
                 pred_data['val_idx'],
                 pred_data['y_true'],
-                pred_data['y_score'],
+                calibrated_val_score,
                 pred_data['groups'],
                 pred_data['eyes'],
                 transition_values,
@@ -594,6 +667,9 @@ def build_ensemble_predictions(predictions: dict, df_per_fold: pd.DataFrame, n_s
         if not sample_scores:
             continue
 
+        ensemble_oof_score = np.mean(calibrated_oof_scores, axis=0)
+        ensemble_threshold = find_best_threshold(oof_y_true, ensemble_oof_score)
+
         fold_rows = []
         for sample_idx, scores in sample_scores.items():
             metadata = sample_meta[sample_idx]
@@ -606,7 +682,7 @@ def build_ensemble_predictions(predictions: dict, df_per_fold: pd.DataFrame, n_s
                     'eye': metadata['eye'],
                     'transition_type': metadata['transition_type'],
                     'ensemble_score': ensemble_score,
-                    'ensemble_pred': int(ensemble_score >= 0.5),
+                    'ensemble_pred': int(ensemble_score >= ensemble_threshold),
                 }
             )
 
@@ -619,6 +695,7 @@ def build_ensemble_predictions(predictions: dict, df_per_fold: pd.DataFrame, n_s
             'groups': fold_df['group'].to_numpy(),
             'eyes': fold_df['eye'].to_numpy(),
             'transition_type': fold_df['transition_type'].to_numpy(),
+            'threshold': ensemble_threshold,
         }
 
         if len(np.unique(fold_df['y_true'])) < 2:
@@ -701,6 +778,139 @@ def write_results_summary(df_per_fold: pd.DataFrame, out_dir: Path, ensemble_mod
         f.write('\n\nBest hyperparameters found by GridSearchCV are saved in: best_hyperparameters.json\n')
 
     return agg
+
+
+def get_threshold_relative_confidence(y_score, decision_threshold):
+    """Return confidence in [0, 1], measured from the learned decision boundary."""
+    y_score = np.asarray(y_score, dtype=float)
+    predicted_class = (y_score >= decision_threshold).astype(np.uint8)
+    confidence = np.zeros_like(y_score, dtype=float)
+
+    positive = predicted_class == 1
+    negative = ~positive
+    if decision_threshold < 1.0:
+        confidence[positive] = (
+            y_score[positive] - decision_threshold
+        ) / (1.0 - decision_threshold)
+    if decision_threshold > 0.0:
+        confidence[negative] = (
+            decision_threshold - y_score[negative]
+        ) / decision_threshold
+
+    return np.clip(confidence, 0.0, 1.0), predicted_class
+
+
+def compute_selective_classification(predictions, ensemble_name, n_splits, out_dir):
+    """Evaluate ensemble abstention using each fold's learned decision threshold."""
+    rows = []
+    certainty_thresholds = np.linspace(0.0, 1.0, 101)
+
+    for fold in range(1, n_splits + 1):
+        key = f"{ensemble_name}_fold{fold}"
+        if key not in predictions:
+            continue
+
+        pred_data = predictions[key]
+        y_true = np.asarray(pred_data['y_true'])
+        y_score = np.asarray(pred_data['y_score'])
+        decision_threshold = float(pred_data['threshold'])
+        confidence, predicted_class = get_threshold_relative_confidence(
+            y_score,
+            decision_threshold,
+        )
+
+        for certainty_threshold in certainty_thresholds:
+            retained = confidence >= certainty_threshold
+            n_retained = int(retained.sum())
+            if n_retained == 0:
+                risk = np.nan
+                accuracy = np.nan
+            else:
+                retained_correct = y_true[retained] == predicted_class[retained]
+                accuracy = float(retained_correct.mean())
+                risk = 1.0 - accuracy
+
+            rows.append({
+                'model': ensemble_name,
+                'fold': fold,
+                'certainty_threshold': certainty_threshold,
+                'decision_threshold': decision_threshold,
+                'n_total': len(y_true),
+                'n_retained': n_retained,
+                'coverage': n_retained / len(y_true),
+                'rejection': 1.0 - (n_retained / len(y_true)),
+                'accuracy': accuracy,
+                'risk': risk,
+            })
+
+    curve_df = pd.DataFrame(rows)
+    if curve_df.empty:
+        raise ValueError(f'No predictions found for selective classification: {ensemble_name}')
+
+    pooled = (
+        curve_df.groupby(['model', 'certainty_threshold'], as_index=False)
+        .agg(n_total=('n_total', 'sum'), n_retained=('n_retained', 'sum'))
+    )
+    pooled['coverage'] = pooled['n_retained'] / pooled['n_total']
+    pooled['rejection'] = 1.0 - pooled['coverage']
+
+    correct_by_threshold = []
+    for certainty_threshold in certainty_thresholds:
+        correct = 0
+        retained = 0
+        for fold in range(1, n_splits + 1):
+            key = f"{ensemble_name}_fold{fold}"
+            if key not in predictions:
+                continue
+            pred_data = predictions[key]
+            y_true = np.asarray(pred_data['y_true'])
+            y_score = np.asarray(pred_data['y_score'])
+            decision_threshold = float(pred_data['threshold'])
+            confidence, predicted_class = get_threshold_relative_confidence(
+                y_score,
+                decision_threshold,
+            )
+            keep = confidence >= certainty_threshold
+            retained += int(keep.sum())
+            correct += int((y_true[keep] == predicted_class[keep]).sum())
+        correct_by_threshold.append((correct, retained))
+
+    pooled['accuracy'] = [
+        correct / retained if retained else np.nan
+        for correct, retained in correct_by_threshold
+    ]
+    pooled['risk'] = 1.0 - pooled['accuracy']
+    pooled['fold'] = 'pooled'
+    pooled['decision_threshold'] = np.nan
+    curve_df = pd.concat([curve_df, pooled[curve_df.columns]], ignore_index=True)
+    curve_df.to_csv(out_dir / 'selective_classification_ensemble.csv', index=False)
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print('Selective-classification CSV saved. Install matplotlib to render the PNG curve.')
+        return curve_df
+
+    pooled_curve = curve_df[
+        (curve_df['fold'] == 'pooled') & (curve_df['coverage'] >= 0.25)
+    ].sort_values('coverage')
+    plt.rcParams.update({
+        'font.family': 'sans-serif',
+        'font.sans-serif': ['Inter', 'DejaVu Sans'],
+    })
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), constrained_layout=True)
+    axes[0].plot(pooled_curve['coverage'] * 100, pooled_curve['risk'] * 100, color='#FCB358', linewidth=2)
+    axes[0].set_xlim(25, 100)
+    axes[0].set(title='Risk-Coverage Curve', xlabel='Coverage (%)', ylabel='Risk / error rate (%)')
+    axes[0].grid(alpha=0.25)
+    axes[1].plot(pooled_curve['rejection'] * 100, pooled_curve['accuracy'] * 100, color='#D97A4A', linewidth=2)
+    axes[1].set_xlim(0, 75)
+    axes[1].set(title='Accuracy-Rejection Curve', xlabel='Rejection (%)', ylabel='Accuracy (%)')
+    axes[1].grid(alpha=0.25)
+    fig.suptitle(f'{ensemble_name}: selective classification')
+    fig.savefig(out_dir / 'selective_classification_ensemble.png', dpi=180)
+    plt.close(fig)
+    return curve_df
 
 
 def compute_pairwise_comparisons(df_per_fold, out_dir):
@@ -940,6 +1150,7 @@ def compute_transition_type_performance(predictions, n_splits, out_dir):
                 'transition_type': pd.to_numeric(
                     pd.Series(transition_type), errors='coerce'
                 ),
+                'patient': pred_data['groups'],
                 'y_true': pred_data['y_true'],
                 'y_pred': pred_data['y_pred'],
                 'y_score': pred_data['y_score'],
@@ -961,35 +1172,25 @@ def compute_transition_type_performance(predictions, n_splits, out_dir):
                 subset = fold_df[fold_df['transition_type'] == t_type]
                 if subset.empty:
                     continue
-
-                auc = np.nan
-                if len(np.unique(subset['y_true'])) == 2:
-                    try:
-                        auc = roc_auc_score(subset['y_true'], subset['y_score'])
-                    except Exception:
-                        auc = np.nan
-
-                precision = precision_score(subset['y_true'], subset['y_pred'], zero_division=0)
-                recall = recall_score(subset['y_true'], subset['y_pred'], zero_division=0)
-                f1 = f1_score(subset['y_true'], subset['y_pred'], zero_division=0)
-                accuracy = accuracy_score(subset['y_true'], subset['y_pred'])
-                balanced = balanced_accuracy_score(subset['y_true'], subset['y_pred'])
-                n_pos = int((subset['y_true'] == 1).sum())
-                n_neg = int((subset['y_true'] == 0).sum())
+                n_eyes = len(subset)
+                correct_predictions = int(
+                    (subset['y_true'].to_numpy() == subset['y_pred'].to_numpy()).sum()
+                )
+                n_patients = int(subset['patient'].nunique())
+                accuracy = correct_predictions / n_eyes
+                predicted_positive_rate = float((subset['y_pred'] == 1).mean())
+                predicted_negative_rate = float((subset['y_pred'] == 0).mean())
 
                 rows.append({
                     'fold': fold,
                     'model': model_name,
                     'transition_type': int(t_type),
-                    'n_samples': len(subset),
-                    'n_positive': n_pos,
-                    'n_negative': n_neg,
+                    'n_eyes': n_eyes,
+                    'n_patients': n_patients,
+                    'correct_predictions': correct_predictions,
                     'accuracy': accuracy,
-                    'balanced_accuracy': balanced,
-                    'precision': precision,
-                    'recall': recall,
-                    'f1': f1,
-                    'auc': auc,
+                    'predicted_positive_rate': predicted_positive_rate,
+                    'predicted_negative_rate': predicted_negative_rate,
                 })
 
         if rows:
@@ -997,43 +1198,36 @@ def compute_transition_type_performance(predictions, n_splits, out_dir):
             model_transition_details[model_name] = details_df
 
             agg = details_df.groupby('transition_type').agg(
-                n_samples=('n_samples', 'sum'),
-                n_positive=('n_positive', 'sum'),
-                n_negative=('n_negative', 'sum'),
-                accuracy_mean=('accuracy', 'mean'),
-                accuracy_std=('accuracy', 'std'),
-                balanced_accuracy_mean=('balanced_accuracy', 'mean'),
-                balanced_accuracy_std=('balanced_accuracy', 'std'),
-                precision_mean=('precision', 'mean'),
-                precision_std=('precision', 'std'),
-                recall_mean=('recall', 'mean'),
-                recall_std=('recall', 'std'),
-                f1_mean=('f1', 'mean'),
-                f1_std=('f1', 'std'),
-                auc_mean=('auc', 'mean'),
-                auc_std=('auc', 'std'),
+                n_patients=('n_patients', 'sum'),
+                n_eyes=('n_eyes', 'sum'),
+                correct_predictions=('correct_predictions', 'sum'),
             )
             agg = agg.reset_index()
+            agg['accuracy'] = (
+                agg['correct_predictions'] / agg['n_eyes']
+            )
+            agg['predicted_positive_rate'] = (
+                details_df.assign(
+                    predicted_positive_eyes=details_df['n_eyes']
+                    * details_df['predicted_positive_rate']
+                )
+                .groupby('transition_type')['predicted_positive_eyes']
+                .sum()
+                .to_numpy()
+                / agg['n_eyes'].to_numpy()
+            )
+            agg['predicted_negative_rate'] = 1 - agg['predicted_positive_rate']
 
             for _, row in agg.iterrows():
                 transition_results.append({
                     'model': model_name,
                     'transition_type': int(row['transition_type']),
-                    'n_samples': int(row['n_samples']),
-                    'n_positive': int(row['n_positive']),
-                    'n_negative': int(row['n_negative']),
-                    'accuracy_mean': row['accuracy_mean'],
-                    'accuracy_std': row['accuracy_std'],
-                    'balanced_accuracy_mean': row['balanced_accuracy_mean'],
-                    'balanced_accuracy_std': row['balanced_accuracy_std'],
-                    'precision_mean': row['precision_mean'],
-                    'precision_std': row['precision_std'],
-                    'recall_mean': row['recall_mean'],
-                    'recall_std': row['recall_std'],
-                    'f1_mean': row['f1_mean'],
-                    'f1_std': row['f1_std'],
-                    'auc_mean': row['auc_mean'],
-                    'auc_std': row['auc_std'],
+                    'n_patients': int(row['n_patients']),
+                    'n_eyes': int(row['n_eyes']),
+                    'correct_predictions': int(row['correct_predictions']),
+                    'accuracy': row['accuracy'],
+                    'predicted_positive_rate': row['predicted_positive_rate'],
+                    'predicted_negative_rate': row['predicted_negative_rate'],
                 })
 
     df_transition_perf = pd.DataFrame(transition_results)
@@ -1128,19 +1322,27 @@ def main():
 
     # CREAR ENSEMBLE A PARTIR DE LOS MEJORES MODELOS
     ensemble_name = f"Ensemble_top{args.ensemble_top_k}"
-    _, df_per_fold, predictions = build_ensemble_predictions(
+    ensemble_models, df_per_fold, predictions = build_ensemble_predictions(
         predictions,
         df_per_fold,
         args.splits,
         top_k=args.ensemble_top_k,
         ensemble_name=ensemble_name,
     )
+    print(f"\nModels included in {ensemble_name}: {', '.join(ensemble_models)}")
 
     with open(run_dir / 'predictions.pkl', 'wb') as f:
         pickle.dump(predictions, f)
 
     df_per_fold.to_csv(run_dir / 'results_per_fold.csv', index=False)
     agg = write_results_summary(df_per_fold, run_dir, ensemble_models=[ensemble_name])
+
+    compute_selective_classification(
+        predictions,
+        ensemble_name,
+        args.splits,
+        run_dir,
+    )
 
     # ANÁLISIS POR TRANSITION_TYPE
     df_transition_perf, transition_perf_results = compute_transition_type_performance(predictions, args.splits, run_dir)
@@ -1178,6 +1380,37 @@ def main():
     print(cm)
     print("\n[[TN, FP]")
     print(" [FN, TP]]")
+
+    # Store the ensemble confusion matrix using the same outer-fold predictions.
+    ensemble_y_true = []
+    ensemble_y_pred = []
+    for fold in range(1, args.splits + 1):
+        key = f"{ensemble_name}_fold{fold}"
+        ensemble_y_true.extend(predictions[key]['y_true'])
+        ensemble_y_pred.extend(predictions[key]['y_pred'])
+
+    ensemble_cm = confusion_matrix(
+        ensemble_y_true,
+        ensemble_y_pred,
+        labels=[0, 1],
+    )
+    pd.DataFrame(
+        ensemble_cm,
+        index=['true_0', 'true_1'],
+        columns=['pred_0', 'pred_1'],
+    ).to_csv(run_dir / 'confusion_matrix_ensemble.csv')
+
+    with open(run_dir / 'confusion_matrices.txt', 'w') as f:
+        f.write(f"Best model: {best_model}\n")
+        f.write("[[TN, FP], [FN, TP]]\n")
+        f.write(f"{cm.tolist()}\n\n")
+        f.write(f"Ensemble: {ensemble_name}\n")
+        f.write("[[TN, FP], [FN, TP]]\n")
+        f.write(f"{ensemble_cm.tolist()}\n")
+
+    print(f"\nConfusion Matrix for {ensemble_name}:")
+    print(ensemble_cm)
+    print("Saved ensemble confusion matrix to:", run_dir / 'confusion_matrix_ensemble.csv')
 
 
 if __name__ == '__main__':
