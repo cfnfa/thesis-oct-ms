@@ -1,0 +1,21 @@
+name: precem
+
+channels:
+  - conda-forge
+
+dependencies:
+  # The pipeline uses Python 3.10 syntax.
+  - python=3.10
+
+  # Data handling and scientific computing
+  - numpy
+  - pandas
+  - scipy
+
+  # Machine-learning models, preprocessing, validation and metrics
+  - "scikit-learn>=1.1"
+  - xgboost
+  - matplotlib
+
+  # Reads configuration from a local .env file
+  - python-dotenv
